@@ -579,6 +579,29 @@ def parse_args(argv=None):
         default=None,
         help="Reject and resample masks where both Magnetic and Density are completely unobserved (default: True for general_v12, False for legacy_v11).",
     )
+    p.add_argument(
+        "--multistep-recursive-continuation",
+        action="store_true",
+        help="Run fully differentiable K-step recursive rollout continuation from a completed checkpoint.",
+    )
+    p.add_argument(
+        "--multistep-k-min",
+        type=int,
+        default=2,
+        help="Minimum recursive forward count K per optimizer update in multistep continuation.",
+    )
+    p.add_argument(
+        "--multistep-k-max",
+        type=int,
+        default=2,
+        help="Maximum recursive forward count K per optimizer update in multistep continuation.",
+    )
+    p.add_argument(
+        "--max-total-forwards",
+        type=int,
+        default=None,
+        help="Optional cumulative forward-pass budget per rank for compute-matched continuation.",
+    )
 
     args = p.parse_args(argv)
     is_legacy_v11 = args.masking_sampler == "legacy_v11"
@@ -590,6 +613,13 @@ def parse_args(argv=None):
         args.diverse_spatial_grid = not is_legacy_v11
     if args.reject_joint_empty is None:
         args.reject_joint_empty = not is_legacy_v11
+    if args.multistep_recursive_continuation:
+        if not args.post_final_continuation:
+            p.error("--multistep-recursive-continuation requires --post-final-continuation")
+        if args.multistep_k_min < 2 or args.multistep_k_max < args.multistep_k_min:
+            p.error("--multistep-k-min must be >= 2 and <= --multistep-k-max")
+        if args.max_total_forwards is not None and args.max_total_forwards < 1:
+            p.error("--max-total-forwards must be >= 1")
     if args.differentiable_phase_c_reuse and not (
         args.gkl_joint_grad_continuation_20ep
         or args.gkl_masking_continuation_20ep
@@ -1438,10 +1468,16 @@ def validate_post_final_continuation(
         source_args.get("epochs")
         if (getattr(args, "temporal_extrapolation_only_continuation", False)
             or getattr(args, "uncertainty_feature_grad_continuation", False)
-            or getattr(args, "joint_nll_grad_continuation", False))
+            or getattr(args, "joint_nll_grad_continuation", False)
+            or getattr(args, "multistep_recursive_continuation", False))
         else source_epoch
     )
-    if source_args.get("final_epoch") != source_epoch or args.epochs != expected_source_epochs:
+    source_final_match = (
+        source_epoch >= int(source_args.get("final_epoch", source_epoch))
+        if getattr(args, "multistep_recursive_continuation", False)
+        else source_args.get("final_epoch") == source_epoch
+    )
+    if not source_final_match or args.epochs != expected_source_epochs:
         raise ValueError(
             "Post-final continuation requires --epochs to match the completed "
             "source checkpoint's predetermined final epoch"
@@ -3338,6 +3374,55 @@ def sample_sliding_window_pair(
     return win_a, win_b, t_a, t_b
 
 
+def sample_sliding_window_trajectory(
+    dataset,
+    run_name: str,
+    t0_hint: Optional[int],
+    slide_step: int,
+    num_windows: int,
+    window_size: int,
+    mean: torch.Tensor,
+    std: torch.Tensor,
+    device: torch.device,
+    generator: Optional[torch.Generator] = None,
+    allowed_runs: Optional[AbstractSet[str]] = None,
+) -> List[torch.Tensor]:
+    """Extract `num_windows` normalized (4, T, X, Z) windows shifted by `slide_step`."""
+    if allowed_runs is not None and run_name not in allowed_runs:
+        raise ValueError(f"Run {run_name!r} is outside allowed split runs")
+    length = int(dataset.get_run_length(run_name)) if hasattr(dataset, "get_run_length") else int(dataset.run_lengths[run_name])
+    max_start = length - window_size
+    if max_start < 0:
+        raise ValueError(f"Run {run_name} has length {length} < window_size={window_size}")
+    if slide_step == 0:
+        t0 = int(t0_hint) if (t0_hint is not None and 0 <= int(t0_hint) <= max_start) else int(
+            torch.randint(0, max_start + 1, (1,), generator=generator).item()
+        )
+        w0 = normalize(dataset.get_run_slice(run_name, t0, t0 + window_size), mean, std).to(device=device, dtype=torch.float32)
+        return [w0 for _ in range(num_windows)]
+    span = (num_windows - 1) * slide_step
+    valid_full = [s0 for s0 in range(0, max_start + 1) if 0 <= s0 + span <= max_start]
+    if valid_full:
+        if t0_hint is not None and int(t0_hint) in valid_full:
+            t0 = int(t0_hint)
+        else:
+            t0 = valid_full[int(torch.randint(len(valid_full), (1,), generator=generator).item())]
+        return [
+            normalize(
+                dataset.get_run_slice(run_name, t0 + k * slide_step, t0 + k * slide_step + window_size),
+                mean, std,
+            ).to(device=device, dtype=torch.float32)
+            for k in range(num_windows)
+        ]
+    t0 = 0 if slide_step > 0 else max_start
+    return [
+        PhaseDStreamingBatch.extract_padded_window(
+            dataset, run_name, t0 + k * slide_step, window_size, mean, std, device,
+        )
+        for k in range(num_windows)
+    ]
+
+
 def curriculum_forward_loss(
     model, model_input, target, mask, lambda_v, lambda_r, reuse_masks=None,
     uncertainty_loss="gaussian_nll", student_t_df=3.0,
@@ -3351,10 +3436,17 @@ def curriculum_forward_loss(
     reuse_targets: Optional[Sequence[torch.Tensor]] = None,
     reuse_noises: Optional[Sequence[torch.Tensor]] = None,
     reconstruction_loss_weighting: str = "group_balanced",
+    multistep_forwards: Optional[int] = None,
 ):
-    """Phase A/B pass or Phase-C reuse for the selected curriculum."""
+    """Phase A/B pass or Phase-C/multi-step reuse for the selected curriculum."""
     three_phase = curriculum_config == "three_phase_global_cosine"
-    if three_phase:
+    if multistep_forwards is not None:
+        k_total = int(multistep_forwards)
+        if k_total < 2:
+            raise ValueError(f"multistep_forwards must be >= 2, got {k_total}")
+        weights = tuple(1.0 / float(k_total) for _ in range(k_total))
+        reuse_steps = k_total - 1
+    elif three_phase:
         normalizer = 1.0 + float(lambda_r)
         weights = (1.0 / normalizer, float(lambda_r) / normalizer, 0.0)
         reuse_steps = 1
@@ -3403,8 +3495,8 @@ def curriculum_forward_loss(
         "L_mu_1": zero, "L_var_1": zero,
         "L_mu_2": zero, "L_var_2": zero,
         "reuse_weight_0": mu_loss.new_tensor(weights[0]),
-        "reuse_weight_1": mu_loss.new_tensor(weights[1]),
-        "reuse_weight_2": mu_loss.new_tensor(weights[2]),
+        "reuse_weight_1": mu_loss.new_tensor(weights[1] if len(weights) > 1 else 0.0),
+        "reuse_weight_2": mu_loss.new_tensor(weights[2] if len(weights) > 2 else 0.0),
         "forwards": 1,
     }
     if gkl_alpha is not None:
@@ -3556,6 +3648,10 @@ def train_one_epoch(
     interior_uniform_weight: float = 0.0,
     diverse_spatial_grid: bool = False,
     reject_joint_empty: bool = False,
+    multistep_recursive_continuation: bool = False,
+    multistep_k_min: int = 2,
+    multistep_k_max: int = 2,
+    max_total_forwards: Optional[int] = None,
 ) -> Dict[str, Any]:
     model.train()
     is_gkl = gkl_continuation_20ep or gkl_joint_grad_continuation_20ep
@@ -3641,7 +3737,37 @@ def train_one_epoch(
 
         step_slide = 0
         reuse_targets = None
-        if sliding_active:
+        step_multistep_k: Optional[int] = None
+        if multistep_recursive_continuation and curriculum_state is not None:
+            step_multistep_k = (
+                int(multistep_k_min)
+                if multistep_k_min == multistep_k_max
+                else int(torch.randint(multistep_k_min, multistep_k_max + 1, (1,), generator=slide_rng).item())
+            )
+            lambda_slide = slide_curriculum_weight(curriculum_state)
+            slide_lambda_sum += lambda_slide
+            if slide_lambda_start is None:
+                slide_lambda_start = lambda_slide
+            slide_lambda_end = lambda_slide
+            slide_batch_count += 1
+            step_slide = sample_slide_step(
+                lambda_slide, window_size=int(y.shape[-3]), generator=slide_rng,
+            )
+            slide_counts[step_slide + int(y.shape[-3])] += 1
+            run_names = batch["metadata"]["run_name"]
+            t0_hints = batch["metadata"]["t0"]
+            traj_lists = [[] for _ in range(step_multistep_k)]
+            for r_name, t0_h in zip(run_names, t0_hints):
+                ws = sample_sliding_window_trajectory(
+                    dataset, str(r_name), int(t0_h), step_slide, step_multistep_k,
+                    int(y.shape[-3]), mean, std, device, generator=slide_rng,
+                    allowed_runs=allowed_runs,
+                )
+                for k_i, w_k in enumerate(ws):
+                    traj_lists[k_i].append(w_k)
+            y = torch.stack(traj_lists[0], dim=0)
+            reuse_targets = tuple(torch.stack(tl, dim=0) for tl in traj_lists[1:])
+        elif sliding_active:
             lambda_slide = slide_curriculum_weight(curriculum_state)
             slide_lambda_sum += lambda_slide
             if slide_lambda_start is None:
@@ -3729,7 +3855,11 @@ def train_one_epoch(
             lambda_start = lambda_start or (lambda_v, lambda_r)
             lambda_end = (lambda_v, lambda_r)
             # Phase D is already a recursive state, so it performs one forward.
-            reuse_steps = (1 if curriculum_config == "three_phase_global_cosine" else 2)
+            reuse_steps = (
+                step_multistep_k - 1
+                if step_multistep_k is not None
+                else (1 if curriculum_config == "three_phase_global_cosine" else 2)
+            )
             reuse_masks = (tuple(
                 sample_training_mask(
                     y, pattern_weights, density_visible_p_zero, density_visible_p_full,
@@ -3786,19 +3916,22 @@ def train_one_epoch(
                     step_progress = min(max((current_step - gkl_start_step) / gkl_duration_steps, 0.0), 1.0)
                     gkl_alpha = 0.5 * (1.0 - math.cos(math.pi * step_progress))
                 reuse_gradient_scale = 0.0
-                if differentiable_phase_c_reuse:
+                if step_multistep_k is not None:
+                    reuse_gradient_scale = 1.0
+                elif differentiable_phase_c_reuse:
                     reuse_gradient_scale = lambda_r if gkl_alpha is None else gkl_alpha
                 loss, pred, output_variance, components = curriculum_forward_loss(
                     model, model_input, y, mask, lambda_v, lambda_r, reuse_masks,
                     uncertainty_loss, student_t_df, curriculum_config,
-                    detach_variance_features=not enable_variance_feature_grad,
-                    detach_mean=not enable_mean_nll_grad,
+                    detach_variance_features=False if step_multistep_k is not None else (not enable_variance_feature_grad),
+                    detach_mean=False if step_multistep_k is not None else (not enable_mean_nll_grad),
                     gkl_alpha=gkl_alpha,
                     reuse_gradient_scale=reuse_gradient_scale,
-                    mean_only_phase_c_reuse=mean_only_phase_c_reuse,
+                    mean_only_phase_c_reuse=False if step_multistep_k is not None else mean_only_phase_c_reuse,
                     slide_step=step_slide,
                     reuse_targets=reuse_targets,
                     reconstruction_loss_weighting=reconstruction_loss_weighting,
+                    multistep_forwards=step_multistep_k,
                 )
                 reconstruction_loss = components["L_mu_0"]
                 variance_loss = components["L_var_0"]
@@ -3852,6 +3985,8 @@ def train_one_epoch(
                 phase_d_stream.advance(pred, output_variance)
             coordinate = curriculum_state["successful_optimizer_steps"]
             curriculum_state["successful_optimizer_steps"] += applied
+            if step_multistep_k is not None and applied:
+                curriculum_state["multistep_total_forwards"] = int(curriculum_state.get("multistep_total_forwards", 0)) + int(components["forwards"])
             with torch.no_grad():
                 component_zero = loss.new_zeros(())
                 mu_0 = components.get("L_mu_0", components.get("L_mu_1", component_zero))
@@ -3894,6 +4029,13 @@ def train_one_epoch(
                     epoch_progress.write(message)
                 else:
                     rank_print(message)
+        if (
+            step_multistep_k is not None
+            and max_total_forwards is not None
+            and curriculum_state is not None
+            and int(curriculum_state.get("multistep_total_forwards", 0)) >= int(max_total_forwards)
+        ):
+            break
 
         with torch.no_grad():
             magnetic_pattern_ids = torch.tensor(
@@ -5351,13 +5493,18 @@ def main():
             epoch_progress.set_postfix(phase="train", lr=f"{epoch_lr:.8g}")
 
         active_phase_d_stream = None
-        if curriculum_state is not None:
+        if curriculum_state is not None and not getattr(args, "multistep_recursive_continuation", False):
             phase_index_at_start = curriculum_phase(
                 epoch, curriculum_state, *curriculum_weights(curriculum_state),
                 args.curriculum_config,
             )[0]
             if phase_index_at_start == 3:
                 active_phase_d_stream = phase_d_stream
+        ms_slide_rng = (
+            torch.Generator().manual_seed(int(args.seed) + int(epoch) * 1009)
+            if getattr(args, "multistep_recursive_continuation", False)
+            else None
+        )
 
         train_metrics = train_one_epoch(
             model=model,
@@ -5422,6 +5569,11 @@ def main():
             interior_uniform_weight=float(getattr(args, "interior_uniform_weight", 0.0)),
             diverse_spatial_grid=bool(getattr(args, "diverse_spatial_grid", False)),
             reject_joint_empty=bool(getattr(args, "reject_joint_empty", False)),
+            slide_rng=ms_slide_rng,
+            multistep_recursive_continuation=bool(getattr(args, "multistep_recursive_continuation", False)),
+            multistep_k_min=int(getattr(args, "multistep_k_min", 2)),
+            multistep_k_max=int(getattr(args, "multistep_k_max", 2)),
+            max_total_forwards=getattr(args, "max_total_forwards", None),
         )
 
         rollout_validation = bool(
@@ -5825,6 +5977,32 @@ def main():
                     dist.barrier()
                 actual_final_epoch = epoch
                 break
+        elif (
+            getattr(args, "multistep_recursive_continuation", False)
+            and getattr(args, "max_total_forwards", None) is not None
+            and curriculum_state is not None
+            and int(curriculum_state.get("multistep_total_forwards", 0)) >= int(args.max_total_forwards)
+        ):
+            if is_main_process():
+                save_checkpoint(
+                    out_dir / "final.pt",
+                    model=model,
+                    optimizer=optimizer,
+                    epoch=epoch,
+                    args=args,
+                    stats=stats,
+                    wandb_run_id=wandb_run.id if wandb_run is not None else None,
+                    scaler=scaler,
+                    curriculum_state=curriculum_state,
+                )
+                epoch_log(
+                    f"Saved multistep final checkpoint at epoch {epoch} "
+                    f"(multistep_total_forwards={curriculum_state.get('multistep_total_forwards')})"
+                )
+            if distributed_is_initialized():
+                dist.barrier()
+            actual_final_epoch = epoch
+            break
         elif epoch == args.final_epoch:
             if distributed_is_initialized():
                 dist.barrier()
