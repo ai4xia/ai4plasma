@@ -46,6 +46,11 @@ run_one() {
         ' bash "${NNODES}" "${GPUS_PER_NODE}" "${MASTER_ADDR}" "${master_port}" "${SLURM_JOB_ID}_${k_min}_${k_max}" \
         train_masked_unet3d.py \
             --h5-dir /pscratch/sd/b/binxia/VPIC_PPPL_HDF5_by_beta_official2500_none_compat \
+            --betas 0.01 0.02 0.04 0.06 0.08 0.1 0.12 0.15 0.18 0.2 \
+            --density-visible-p-zero 0.05 \
+            --density-visible-p-full 0.05 \
+            --magnetic-visible-p-zero 0.05 \
+            --magnetic-visible-p-full 0.05 \
             --out-dir "${out_dir}" \
             --post-final-continuation "${SRC_CKPT}" \
             --multistep-recursive-continuation \
@@ -59,7 +64,6 @@ run_one() {
             --uncertainty-loss generalized_kl \
             --curriculum-training \
             --curriculum-config three_phase_global_cosine \
-            --global-cosine-lr \
             --lr 0.0002 \
             --min-lr 1e-5 \
             --warmup-epochs 5 \
@@ -70,8 +74,6 @@ run_one() {
             --num-workers 4 \
             --amp \
             --amp-dtype bfloat16 \
-            --joint-nll-grad \
-            --differentiable-phase-c-reuse \
             --reconstruction-loss-weighting channel_equal \
             --masking-sampler general_v12 \
             --interior-uniform-weight 0.5 \

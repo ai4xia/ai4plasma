@@ -1683,6 +1683,11 @@ def validate_post_final_continuation(
             and args.masking_version == "independentBD_fiveMask_logUniformCounts_orientedSpatialBlock_sharedTemporal_v11"
         ):
             compatible_args.masking_version = source_masking
+    if getattr(args, "multistep_recursive_continuation", False):
+        compatible_args.joint_nll_grad = source_args.get("joint_nll_grad", False)
+        compatible_args.differentiable_phase_c_reuse = source_args.get(
+            "differentiable_phase_c_reuse", False,
+        )
     if getattr(args, "gkl_continuation_20ep", False) or getattr(args, "gkl_joint_grad_continuation_20ep", False):
         compatible_args.gkl_continuation_20ep = source_args.get(
             "gkl_continuation_20ep", False,
