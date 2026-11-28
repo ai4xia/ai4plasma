@@ -3710,7 +3710,7 @@ def train_one_epoch(
         if curriculum_state is None or not curriculum_is_complete(curriculum_state):
             raise ValueError("Stateful Phase D requires a complete curriculum")
         phase_d_stream.begin_epoch()
-    sliding_active = bool((phase_d_sliding_curriculum or adaptive_phase_d_sliding) and curriculum_state is not None)
+    sliding_active = bool((phase_d_sliding_curriculum or adaptive_phase_d_sliding or multistep_recursive_continuation) and curriculum_state is not None)
     if sliding_active and dataset is None:
         raise ValueError("Unified sliding-window Phase D requires dataset access")
     if sliding_active and slide_rng is None:
