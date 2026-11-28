@@ -3403,7 +3403,7 @@ def sample_sliding_window_trajectory(
         t0 = int(t0_hint) if (t0_hint is not None and 0 <= int(t0_hint) <= max_start) else int(
             torch.randint(0, max_start + 1, (1,), generator=generator).item()
         )
-        w0 = normalize(dataset.get_run_slice(run_name, t0, t0 + window_size), mean, std).to(device=device, dtype=torch.float32)
+        w0 = normalize(dataset.get_run_slice(run_name, t0, t0 + window_size).to(device=device, dtype=torch.float32), mean, std)
         return [w0 for _ in range(num_windows)]
     span = (num_windows - 1) * slide_step
     valid_full = [s0 for s0 in range(0, max_start + 1) if 0 <= s0 + span <= max_start]
@@ -3414,9 +3414,9 @@ def sample_sliding_window_trajectory(
             t0 = valid_full[int(torch.randint(len(valid_full), (1,), generator=generator).item())]
         return [
             normalize(
-                dataset.get_run_slice(run_name, t0 + k * slide_step, t0 + k * slide_step + window_size),
+                dataset.get_run_slice(run_name, t0 + k * slide_step, t0 + k * slide_step + window_size).to(device=device, dtype=torch.float32),
                 mean, std,
-            ).to(device=device, dtype=torch.float32)
+            )
             for k in range(num_windows)
         ]
     t0 = 0 if slide_step > 0 else max_start
