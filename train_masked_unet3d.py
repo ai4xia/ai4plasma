@@ -602,6 +602,16 @@ def parse_args(argv=None):
         default=None,
         help="Optional cumulative forward-pass budget per rank for compute-matched continuation.",
     )
+    p.add_argument(
+        "--save-epoch-checkpoints",
+        action="store_true",
+        help="Also save checkpoint_ep{epoch:03d}.pt at the end of every epoch.",
+    )
+    p.add_argument(
+        "--recursive-val-every-epoch",
+        action="store_true",
+        help="Run fixed k=1..4 recursive validation before epoch start (epoch-0 baseline) and after every epoch.",
+    )
 
     args = p.parse_args(argv)
     is_legacy_v11 = args.masking_sampler == "legacy_v11"
@@ -1473,7 +1483,7 @@ def validate_post_final_continuation(
         else source_epoch
     )
     source_final_match = (
-        source_epoch >= int(source_args.get("final_epoch", source_epoch))
+        source_epoch >= int(source_args.get("epochs", source_epoch))
         if getattr(args, "multistep_recursive_continuation", False)
         else source_args.get("final_epoch") == source_epoch
     )
@@ -1684,10 +1694,12 @@ def validate_post_final_continuation(
         ):
             compatible_args.masking_version = source_masking
     if getattr(args, "multistep_recursive_continuation", False):
+        compatible_args.post_final_continuation = source_args.get("post_final_continuation")
         compatible_args.joint_nll_grad = source_args.get("joint_nll_grad", False)
         compatible_args.differentiable_phase_c_reuse = source_args.get(
             "differentiable_phase_c_reuse", False,
         )
+        compatible_args.max_total_forwards = source_args.get("max_total_forwards")
     if getattr(args, "gkl_continuation_20ep", False) or getattr(args, "gkl_joint_grad_continuation_20ep", False):
         compatible_args.gkl_continuation_20ep = source_args.get(
             "gkl_continuation_20ep", False,
@@ -4561,6 +4573,110 @@ def validate(
 
 
 @torch.no_grad()
+@torch.no_grad()
+def validate_recursive_depths(
+    model: nn.Module,
+    dataset: Any,
+    val_runs: Sequence[str],
+    device: torch.device,
+    mean: torch.Tensor,
+    std: torch.Tensor,
+    window_size: int = 24,
+    amp: bool = True,
+    amp_dtype: torch.dtype = torch.bfloat16,
+    seed: int = 91000,
+) -> Dict[str, Any]:
+    """Evaluate fixed k=1..4 recursive rollout on a stratified validation subset."""
+    was_training = model.training
+    model.eval()
+    by_beta: Dict[float, List[str]] = {}
+    for r in val_runs:
+        b = float(str(r).split("_")[0].replace("beta", ""))
+        by_beta.setdefault(b, []).append(str(r))
+    sel_runs: List[str] = []
+    for b in sorted(by_beta.keys()):
+        sel_runs.extend(sorted(by_beta[b])[:2])
+
+    T = int(window_size)
+    X, Z = int(mean.shape[-2]) if mean.ndim == 5 and mean.shape[-2] > 1 else 154, 62
+    dummy = torch.zeros((1, 4, T, X, Z), device=device, dtype=torch.float32)
+    mask_a, _ = make_fixed_validation_mask("spatial_random", dummy.shape, device=device, dtype=torch.float32)
+    unobs = mask_a[0] < 0.5
+
+    per_k: Dict[int, List[Dict[str, float]]] = {1: [], 2: [], 3: [], 4: []}
+    for r_idx, rname in enumerate(sel_runs):
+        L = int(dataset.get_run_length(rname))
+        beta_v = float(rname.split("_")[0].replace("beta", ""))
+        full_norm = normalize(dataset.get_run_slice(rname, 0, L).unsqueeze(0).to(device), mean, std)
+        for s in (1, -1, 6, -6, 12, -12, 24, -24):
+            if L < T + 3 * abs(s):
+                continue
+            start_0 = 0 if s > 0 else (L - T)
+            gn = torch.Generator("cpu").manual_seed(seed + r_idx * 100 + s + 10)
+            all_n = torch.randn((1, 4, L, X, Z), generator=gn, dtype=torch.float32).to(device)
+            pp = pv = None
+            for k in range(4):
+                tk = start_0 + k * s
+                wk = full_norm[:, :, tk : tk + T]
+                nk = all_n[:, :, tk : tk + T]
+                if k == 0:
+                    iv = 1.0 - mask_a
+                    ik = torch.cat([torch.where(iv > 0.5, nk, wk), iv], dim=1)
+                else:
+                    ik, _ = build_sliding_reuse_input(
+                        wk, mask_a, pp, pv, slide_step=s, noise_b=nk, reuse_gradient_scale=0.0
+                    )
+                with torch.amp.autocast("cuda", enabled=(amp and device.type == "cuda"), dtype=amp_dtype):
+                    pk, vk = model(ik)
+                sq = (pk[0].float() - wk[0]).square()
+                vf = vk[0].float()
+                mse_val = float(sq[unobs].mean().item())
+                var_val = float(vf[unobs].mean().item())
+                m_safe = sq[unobs].clamp_min(1e-8)
+                v_safe = vf[unobs].clamp_min(1e-8)
+                gkl_val = float((m_safe * torch.log(m_safe / v_safe) - m_safe + v_safe).mean().item())
+                rec = {
+                    "beta": beta_v, "abs_s": abs(s),
+                    "mse": mse_val, "var": var_val, "gkl": gkl_val,
+                }
+                for ci, cn in enumerate(("Bx", "By", "Bz", "Density")):
+                    rec[f"{cn}_mse"] = float(sq[ci][unobs[ci]].mean().item())
+                    rec[f"{cn}_var"] = float(vf[ci][unobs[ci]].mean().item())
+                per_k[k + 1].append(rec)
+                pp, pv = pk, vk
+
+    summary: Dict[str, Any] = {"n_runs": len(sel_runs), "depths": {}}
+    for k in (1, 2, 3, 4):
+        recs = per_k[k]
+        m_mean = sum(r["mse"] for r in recs) / max(1, len(recs))
+        v_mean = sum(r["var"] for r in recs) / max(1, len(recs))
+        g_mean = sum(r["gkl"] for r in recs) / max(1, len(recs))
+        d_info: Dict[str, Any] = {
+            "n_traj": len(recs),
+            "mse": m_mean, "var": v_mean, "var_mse_ratio": v_mean / max(1e-12, m_mean), "gkl": g_mean,
+        }
+        for cn in ("Bx", "By", "Bz", "Density"):
+            cm = sum(r[f"{cn}_mse"] for r in recs) / max(1, len(recs))
+            cv = sum(r[f"{cn}_var"] for r in recs) / max(1, len(recs))
+            d_info[f"{cn}_mse"] = cm
+            d_info[f"{cn}_var_mse"] = cv / max(1e-12, cm)
+        for lbl, pred_fn in [
+            ("short_s1_6", lambda r: r["abs_s"] <= 6),
+            ("fresh_s24", lambda r: r["abs_s"] == 24),
+            ("high_beta", lambda r: r["beta"] >= 0.12),
+        ]:
+            sub = [r for r in recs if pred_fn(r)]
+            if sub:
+                sm = sum(r["mse"] for r in sub) / len(sub)
+                sv = sum(r["var"] for r in sub) / len(sub)
+                d_info[f"{lbl}_mse"] = sm
+                d_info[f"{lbl}_var_mse"] = sv / max(1e-12, sm)
+        summary["depths"][str(k)] = d_info
+    if was_training:
+        model.train()
+    return summary
+
+
 def validate_sliding_windows(
     model: torch.nn.Module,
     dataset: Any,
@@ -5449,9 +5565,47 @@ def main():
                 or args.uncertainty_feature_grad_continuation
                 or args.joint_nll_grad_continuation):
             first_history_epoch = 277
+        elif getattr(args, "multistep_recursive_continuation", False) and history:
+            first_history_epoch = int(history[0]["epoch"])
         history = history_through_checkpoint(
             history, start_epoch - 1, first_epoch=first_history_epoch,
         )
+    rec_val_path = out_dir / "recursive_val_history.json"
+    rec_val_history: List[Dict[str, Any]] = []
+    if rec_val_path.is_file():
+        try:
+            rec_val_history = json.loads(rec_val_path.read_text())
+        except Exception:
+            rec_val_history = []
+    if getattr(args, "recursive_val_every_epoch", False) and not any(
+        int(item.get("epoch", -1)) == start_epoch - 1 for item in rec_val_history
+    ):
+        if is_main_process():
+            rv0 = validate_recursive_depths(
+                model=(model.module if isinstance(model, DistributedDataParallel) else model),
+                dataset=dataset,
+                val_runs=val_runs,
+                device=device,
+                mean=mean,
+                std=std,
+                window_size=args.delta_t,
+                amp=args.amp,
+                amp_dtype=getattr(torch, args.amp_dtype),
+            )
+            rv0["epoch"] = start_epoch - 1
+            rv0["successful_optimizer_steps"] = (curriculum_state or {}).get("successful_optimizer_steps", 0)
+            rv0["multistep_total_forwards"] = (curriculum_state or {}).get("multistep_total_forwards", 0)
+            rec_val_history.append(rv0)
+            save_history_atomic(rec_val_path, rec_val_history)
+            rank_print(
+                f"Recursive Val baseline (epoch {start_epoch - 1}): "
+                + " | ".join(
+                    f"k={k}: mse={rv0['depths'][str(k)]['mse']:.6f} ratio={rv0['depths'][str(k)]['var_mse_ratio']:.3f} gkl={rv0['depths'][str(k)]['gkl']:.6f}"
+                    for k in (1, 2, 3, 4)
+                )
+            )
+        if distributed_is_initialized():
+            dist.barrier()
 
     epoch_progress = None
     if is_main_process():
@@ -5645,6 +5799,33 @@ def main():
             )
         if distributed_is_initialized():
             dist.barrier()
+        if getattr(args, "recursive_val_every_epoch", False):
+            if is_main_process():
+                rv_ep = validate_recursive_depths(
+                    model=(model.module if isinstance(model, DistributedDataParallel) else model),
+                    dataset=dataset,
+                    val_runs=val_runs,
+                    device=device,
+                    mean=mean,
+                    std=std,
+                    window_size=args.delta_t,
+                    amp=args.amp,
+                    amp_dtype=getattr(torch, args.amp_dtype),
+                )
+                rv_ep["epoch"] = epoch
+                rv_ep["successful_optimizer_steps"] = (curriculum_state or {}).get("successful_optimizer_steps", 0)
+                rv_ep["multistep_total_forwards"] = (curriculum_state or {}).get("multistep_total_forwards", 0)
+                rec_val_history.append(rv_ep)
+                save_history_atomic(rec_val_path, rec_val_history)
+                epoch_log(
+                    f"  Recursive Val (epoch {epoch}): "
+                    + " | ".join(
+                        f"k={k}: mse={rv_ep['depths'][str(k)]['mse']:.6f} ratio={rv_ep['depths'][str(k)]['var_mse_ratio']:.3f} gkl={rv_ep['depths'][str(k)]['gkl']:.6f}"
+                        for k in (1, 2, 3, 4)
+                    )
+                )
+            if distributed_is_initialized():
+                dist.barrier()
         validation_seconds = time.perf_counter() - validation_started
 
         row = {
@@ -5958,6 +6139,18 @@ def main():
                 scaler=scaler,
                 curriculum_state=curriculum_state,
             )
+            if getattr(args, "save_epoch_checkpoints", False):
+                save_checkpoint(
+                    out_dir / f"checkpoint_ep{epoch:03d}.pt",
+                    model=model,
+                    optimizer=optimizer,
+                    epoch=epoch,
+                    args=args,
+                    stats=stats,
+                    wandb_run_id=wandb_run.id if wandb_run is not None else None,
+                    scaler=scaler,
+                    curriculum_state=curriculum_state,
+                )
         if distributed_is_initialized():
             dist.barrier()
         if dynamic_termination:
