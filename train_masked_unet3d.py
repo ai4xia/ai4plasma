@@ -612,6 +612,16 @@ def parse_args(argv=None):
         action="store_true",
         help="Run fixed k=1..4 recursive validation before epoch start (epoch-0 baseline) and after every epoch.",
     )
+    p.add_argument(
+        "--trajectory-consistent-observations",
+        action="store_true",
+        help="Keep observation masks physically consistent across recursive rollout forwards.",
+    )
+    p.add_argument(
+        "--recursive-val-indep-bd",
+        action="store_true",
+        help="Use fixed independent B/D (50%/50%) spatial probes in validate_recursive_depths.",
+    )
 
     args = p.parse_args(argv)
     is_legacy_v11 = args.masking_sampler == "legacy_v11"
@@ -630,6 +640,8 @@ def parse_args(argv=None):
             p.error("--multistep-k-min must be >= 2 and <= --multistep-k-max")
         if args.max_total_forwards is not None and args.max_total_forwards < 1:
             p.error("--max-total-forwards must be >= 1")
+    if args.trajectory_consistent_observations and not args.multistep_recursive_continuation:
+        p.error("--trajectory-consistent-observations requires --multistep-recursive-continuation")
     if args.differentiable_phase_c_reuse and not (
         args.gkl_joint_grad_continuation_20ep
         or args.gkl_masking_continuation_20ep
@@ -1700,6 +1712,12 @@ def validate_post_final_continuation(
             "differentiable_phase_c_reuse", False,
         )
         compatible_args.max_total_forwards = source_args.get("max_total_forwards")
+        compatible_args.trajectory_consistent_observations = source_args.get(
+            "trajectory_consistent_observations", False,
+        )
+        compatible_args.recursive_val_indep_bd = source_args.get(
+            "recursive_val_indep_bd", False,
+        )
     if getattr(args, "gkl_continuation_20ep", False) or getattr(args, "gkl_joint_grad_continuation_20ep", False):
         compatible_args.gkl_continuation_20ep = source_args.get(
             "gkl_continuation_20ep", False,
@@ -3296,6 +3314,110 @@ def build_sliding_reuse_input(
     return torch.cat([values, input_variance], dim=1), exact_mask
 
 
+def _extend_temporal_visibility(
+    init_vis: torch.Tensor,
+    pat: str,
+    vis_count: Optional[int],
+    slide_step: int,
+    reuse_steps: int,
+    generator: Optional[torch.Generator] = None,
+) -> List[torch.Tensor]:
+    """Extend a (T,) boolean temporal visibility vector coherently in physical time."""
+    T = int(init_vis.shape[0])
+    if slide_step == 0:
+        return [init_vis.clone() for _ in range(reuse_steps)]
+    abs_s = abs(slide_step)
+    L_traj = T + reuse_steps * abs_s
+    traj = torch.zeros(L_traj, dtype=torch.bool, device=init_vis.device)
+    init_start = 0 if slide_step > 0 else (L_traj - T)
+    traj[init_start : init_start + T] = init_vis
+
+    p_vis = float(vis_count) / float(T) if vis_count is not None else float(init_vis.float().mean().item())
+    p_vis = max(0.0, min(1.0, p_vis))
+    ext_indices = range(T, L_traj) if slide_step > 0 else range(L_traj - T - 1, -1, -1)
+
+    if pat == "temporal_random":
+        if generator is not None:
+            draws = torch.rand(len(ext_indices), generator=generator) < p_vis
+        else:
+            draws = torch.rand(len(ext_indices)) < p_vis
+        for idx_pos, t_phys in enumerate(ext_indices):
+            traj[t_phys] = bool(draws[idx_pos].item())
+    else:
+        # temporal_block: propagate boundary state with rare block transitions (hazard 1/T)
+        prev_state = bool(init_vis[-1].item()) if slide_step > 0 else bool(init_vis[0].item())
+        all_same = bool((init_vis == init_vis[0]).all().item())
+        if vis_count in (0, T) and all_same:
+            for t_phys in ext_indices:
+                traj[t_phys] = prev_state
+        else:
+            flipped = False
+            hazard = 1.0 / max(1.0, float(T))
+            for t_phys in ext_indices:
+                if not flipped:
+                    r = float(torch.rand(1, generator=generator).item()) if generator is not None else float(torch.rand(1).item())
+                    if r < hazard:
+                        prev_state = not prev_state
+                        flipped = True
+                traj[t_phys] = prev_state
+
+    out: List[torch.Tensor] = []
+    for k in range(1, reuse_steps + 1):
+        tk = init_start + k * slide_step
+        out.append(traj[tk : tk + T].clone())
+    return out
+
+
+def build_trajectory_consistent_reuse_masks(
+    initial_mask: torch.Tensor,
+    magnetic_patterns: Sequence[str],
+    density_patterns: Sequence[str],
+    magnetic_visible_counts: Sequence[Optional[int]],
+    density_visible_counts: Sequence[Optional[int]],
+    slide_step: int,
+    reuse_steps: int,
+    reject_joint_empty: bool = True,
+    generator: Optional[torch.Generator] = None,
+) -> Tuple[torch.Tensor, ...]:
+    """Build physically consistent reuse masks for K-step sliding trajectories."""
+    B, C, T, X, Z = initial_mask.shape
+    masks = [initial_mask.clone() for _ in range(reuse_steps)]
+    if slide_step == 0:
+        return tuple(masks)
+
+    for i in range(B):
+        m_pat = magnetic_patterns[i]
+        d_pat = density_patterns[i]
+        m_is_temp = m_pat in TEMPORAL_MASK_PATTERNS
+        d_is_temp = d_pat in TEMPORAL_MASK_PATTERNS
+        if not m_is_temp and not d_is_temp:
+            continue
+
+        for attempt in range(33):
+            if m_is_temp:
+                m_init = initial_mask[i, 0, :, 0, 0] > 0.5
+                m_seqs = _extend_temporal_visibility(
+                    m_init, m_pat, magnetic_visible_counts[i], slide_step, reuse_steps, generator=generator,
+                )
+                for step_i in range(reuse_steps):
+                    masks[step_i][i, 0:3] = m_seqs[step_i].to(initial_mask.dtype).view(1, T, 1, 1).expand(3, T, X, Z)
+            if d_is_temp:
+                d_init = initial_mask[i, 3, :, 0, 0] > 0.5
+                d_seqs = _extend_temporal_visibility(
+                    d_init, d_pat, density_visible_counts[i], slide_step, reuse_steps, generator=generator,
+                )
+                for step_i in range(reuse_steps):
+                    masks[step_i][i, 3:4] = d_seqs[step_i].to(initial_mask.dtype).view(1, T, 1, 1).expand(1, T, X, Z)
+
+            if not reject_joint_empty or all(bool((masks[step_i][i] > 0.5).any().item()) for step_i in range(reuse_steps)):
+                break
+            if attempt == 32:
+                for step_i in range(reuse_steps):
+                    if not bool((masks[step_i][i] > 0.5).any().item()):
+                        masks[step_i][i, :, -1 if slide_step > 0 else 0] = 1.0
+    return tuple(masks)
+
+
 def sample_sliding_window_pair(
     dataset,
     run_name: str,
@@ -3669,6 +3791,7 @@ def train_one_epoch(
     multistep_k_min: int = 2,
     multistep_k_max: int = 2,
     max_total_forwards: Optional[int] = None,
+    trajectory_consistent_observations: bool = False,
 ) -> Dict[str, Any]:
     model.train()
     is_gkl = gkl_continuation_20ep or gkl_joint_grad_continuation_20ep
@@ -3877,20 +4000,35 @@ def train_one_epoch(
                 if step_multistep_k is not None
                 else (1 if curriculum_config == "three_phase_global_cosine" else 2)
             )
-            reuse_masks = (tuple(
-                sample_training_mask(
-                    y, pattern_weights, density_visible_p_zero, density_visible_p_full,
-                    magnetic_visible_p_zero, magnetic_visible_p_full,
-                    temporal_extrapolation_continuation,
-                    temporal_extrapolation_only_continuation,
-                    grid_match_prob=grid_match_prob,
-                    grid_match_mode=grid_match_mode,
-                    interior_uniform_weight=interior_uniform_weight,
-                    diverse_spatial_grid=diverse_spatial_grid,
-                    reject_joint_empty=reject_joint_empty,
-                )[0]
-                for _ in range(reuse_steps)
-            ) if lambda_r > 0 and not phase_d_active else None)
+            if lambda_r > 0 and not phase_d_active:
+                if step_multistep_k is not None and trajectory_consistent_observations:
+                    reuse_masks = build_trajectory_consistent_reuse_masks(
+                        mask,
+                        magnetic_patterns=magnetic_patterns,
+                        density_patterns=density_patterns,
+                        magnetic_visible_counts=magnetic_visible_counts,
+                        density_visible_counts=density_visible_counts,
+                        slide_step=step_slide,
+                        reuse_steps=reuse_steps,
+                        reject_joint_empty=reject_joint_empty,
+                    )
+                else:
+                    reuse_masks = tuple(
+                        sample_training_mask(
+                            y, pattern_weights, density_visible_p_zero, density_visible_p_full,
+                            magnetic_visible_p_zero, magnetic_visible_p_full,
+                            temporal_extrapolation_continuation,
+                            temporal_extrapolation_only_continuation,
+                            grid_match_prob=grid_match_prob,
+                            grid_match_mode=grid_match_mode,
+                            interior_uniform_weight=interior_uniform_weight,
+                            diverse_spatial_grid=diverse_spatial_grid,
+                            reject_joint_empty=reject_joint_empty,
+                        )[0]
+                        for _ in range(reuse_steps)
+                    )
+            else:
+                reuse_masks = None
 
         with torch.cuda.amp.autocast(enabled=(amp and device.type == "cuda"), dtype=amp_dtype):
             if phase_d_active:
@@ -4585,6 +4723,7 @@ def validate_recursive_depths(
     amp: bool = True,
     amp_dtype: torch.dtype = torch.bfloat16,
     seed: int = 91000,
+    independent_bd: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate fixed k=1..4 recursive rollout on a stratified validation subset."""
     was_training = model.training
@@ -4600,11 +4739,20 @@ def validate_recursive_depths(
     T = int(window_size)
     X, Z = int(mean.shape[-2]) if mean.ndim == 5 and mean.shape[-2] > 1 else 154, 62
     dummy = torch.zeros((1, 4, T, X, Z), device=device, dtype=torch.float32)
-    mask_a, _ = make_fixed_validation_mask("spatial_random", dummy.shape, device=device, dtype=torch.float32)
-    unobs = mask_a[0] < 0.5
+    mask_shared, _ = make_fixed_validation_mask("spatial_random", dummy.shape, device=device, dtype=torch.float32)
 
     per_k: Dict[int, List[Dict[str, float]]] = {1: [], 2: [], 3: [], 4: []}
     for r_idx, rname in enumerate(sel_runs):
+        if independent_bd:
+            from data.masking import _random_probe_plane
+            gm = torch.Generator("cpu").manual_seed(82000 + r_idx * 31 + 50 * 7 + 50)
+            n_probes = int(round(X * Z * 0.5))
+            pb = _random_probe_plane(1, 1, X, Z, n_probes, gm)[0]
+            pd_p = _random_probe_plane(1, 1, X, Z, n_probes, gm)[0]
+            mask_a = torch.cat([pb.expand(1, 3, T, X, Z), pd_p.expand(1, 1, T, X, Z)], dim=1).to(device=device, dtype=torch.float32)
+        else:
+            mask_a = mask_shared
+        unobs = mask_a[0] < 0.5
         L = int(dataset.get_run_length(rname))
         beta_v = float(rname.split("_")[0].replace("beta", ""))
         full_norm = normalize(dataset.get_run_slice(rname, 0, L).unsqueeze(0).to(device), mean, std)
@@ -5591,6 +5739,7 @@ def main():
                 window_size=args.delta_t,
                 amp=args.amp,
                 amp_dtype=getattr(torch, args.amp_dtype),
+                independent_bd=bool(getattr(args, "recursive_val_indep_bd", False)),
             )
             rv0["epoch"] = start_epoch - 1
             rv0["successful_optimizer_steps"] = (curriculum_state or {}).get("successful_optimizer_steps", 0)
@@ -5733,6 +5882,7 @@ def main():
             multistep_k_min=int(getattr(args, "multistep_k_min", 2)),
             multistep_k_max=int(getattr(args, "multistep_k_max", 2)),
             max_total_forwards=getattr(args, "max_total_forwards", None),
+            trajectory_consistent_observations=bool(getattr(args, "trajectory_consistent_observations", False)),
         )
 
         rollout_validation = bool(
@@ -5811,6 +5961,7 @@ def main():
                     window_size=args.delta_t,
                     amp=args.amp,
                     amp_dtype=getattr(torch, args.amp_dtype),
+                    independent_bd=bool(getattr(args, "recursive_val_indep_bd", False)),
                 )
                 rv_ep["epoch"] = epoch
                 rv_ep["successful_optimizer_steps"] = (curriculum_state or {}).get("successful_optimizer_steps", 0)
