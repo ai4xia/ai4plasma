@@ -622,6 +622,12 @@ def parse_args(argv=None):
         action="store_true",
         help="Use fixed independent B/D (50%/50%) spatial probes in validate_recursive_depths.",
     )
+    p.add_argument(
+        "--high-overlap-sampling-prob",
+        type=float,
+        default=0.0,
+        help="Probability of sampling a high-overlap slide offset 1<=|s|<=6 in multistep continuation.",
+    )
 
     args = p.parse_args(argv)
     is_legacy_v11 = args.masking_sampler == "legacy_v11"
@@ -642,6 +648,10 @@ def parse_args(argv=None):
             p.error("--max-total-forwards must be >= 1")
     if args.trajectory_consistent_observations and not args.multistep_recursive_continuation:
         p.error("--trajectory-consistent-observations requires --multistep-recursive-continuation")
+    if not (0.0 <= float(args.high_overlap_sampling_prob) <= 1.0):
+        p.error("--high-overlap-sampling-prob must lie in [0, 1]")
+    if float(args.high_overlap_sampling_prob) > 0.0 and not args.multistep_recursive_continuation:
+        p.error("--high-overlap-sampling-prob > 0 requires --multistep-recursive-continuation")
     if args.differentiable_phase_c_reuse and not (
         args.gkl_joint_grad_continuation_20ep
         or args.gkl_masking_continuation_20ep
@@ -1718,6 +1728,9 @@ def validate_post_final_continuation(
         compatible_args.recursive_val_indep_bd = source_args.get(
             "recursive_val_indep_bd", False,
         )
+        compatible_args.high_overlap_sampling_prob = source_args.get(
+            "high_overlap_sampling_prob", 0.0,
+        )
     if getattr(args, "gkl_continuation_20ep", False) or getattr(args, "gkl_joint_grad_continuation_20ep", False):
         compatible_args.gkl_continuation_20ep = source_args.get(
             "gkl_continuation_20ep", False,
@@ -2089,8 +2102,12 @@ def sample_slide_step(
     lambda_slide: float,
     window_size: int = 24,
     generator: Optional[torch.Generator] = None,
+    high_overlap_prob: float = 0.0,
+    high_overlap_max_step: int = 6,
 ) -> int:
-    """Sample s in {-T..T} from P(s; p) = (1 - lambda_slide) * 1_{s=0} + lambda_slide / (2T + 1)."""
+    """Sample s in {-T..T} from P(s; p) = (1 - lambda_slide) * 1_{s=0} + lambda_slide / (2T + 1),
+    optionally mixed with uniform 1 <= |s| <= high_overlap_max_step with probability `high_overlap_prob`.
+    """
     lambda_slide = float(lambda_slide)
     if not 0.0 <= lambda_slide <= 1.0:
         raise ValueError(f"lambda_slide must be in [0, 1], got {lambda_slide}")
@@ -2099,6 +2116,12 @@ def sample_slide_step(
     u = float(torch.rand((), generator=generator).item())
     if u < 1.0 - lambda_slide:
         return 0
+    if high_overlap_prob > 0.0:
+        u_ho = float(torch.rand((), generator=generator).item())
+        if u_ho < float(high_overlap_prob):
+            k_max = min(int(high_overlap_max_step), int(window_size))
+            idx = int(torch.randint(0, 2 * k_max, (1,), generator=generator).item())
+            return (idx - k_max) if idx < k_max else (idx - k_max + 1)
     return int(torch.randint(-window_size, window_size + 1, (1,), generator=generator).item())
 
 
@@ -3792,6 +3815,7 @@ def train_one_epoch(
     multistep_k_max: int = 2,
     max_total_forwards: Optional[int] = None,
     trajectory_consistent_observations: bool = False,
+    high_overlap_sampling_prob: float = 0.0,
 ) -> Dict[str, Any]:
     model.train()
     is_gkl = gkl_continuation_20ep or gkl_joint_grad_continuation_20ep
@@ -3892,6 +3916,7 @@ def train_one_epoch(
             slide_batch_count += 1
             step_slide = sample_slide_step(
                 lambda_slide, window_size=int(y.shape[-3]), generator=slide_rng,
+                high_overlap_prob=high_overlap_sampling_prob,
             )
             slide_counts[step_slide + int(y.shape[-3])] += 1
             run_names = batch["metadata"]["run_name"]
@@ -3916,6 +3941,7 @@ def train_one_epoch(
             slide_batch_count += 1
             step_slide = sample_slide_step(
                 lambda_slide, window_size=int(y.shape[-3]), generator=slide_rng,
+                high_overlap_prob=high_overlap_sampling_prob,
             )
             slide_counts[step_slide + int(y.shape[-3])] += 1
             if step_slide != 0:
@@ -5883,6 +5909,7 @@ def main():
             multistep_k_max=int(getattr(args, "multistep_k_max", 2)),
             max_total_forwards=getattr(args, "max_total_forwards", None),
             trajectory_consistent_observations=bool(getattr(args, "trajectory_consistent_observations", False)),
+            high_overlap_sampling_prob=float(getattr(args, "high_overlap_sampling_prob", 0.0)),
         )
 
         rollout_validation = bool(
