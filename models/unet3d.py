@@ -269,8 +269,12 @@ class UNet3D(nn.Module):
         use_attention: bool = False,
         spatial_only_pooling: bool = False,
         uncertainty_aware: bool = False,
+        variance_head_type: str = "linear",
     ):
         super().__init__()
+        if variance_head_type not in ("linear", "mlp"):
+            raise ValueError(f"Unsupported variance_head_type={variance_head_type!r}; expected 'linear' or 'mlp'.")
+        self.variance_head_type = str(variance_head_type)
 
         channel_mults = tuple(int(mult) for mult in channel_mults)
         if len(channel_mults) not in {3, 4}:
@@ -336,10 +340,16 @@ class UNet3D(nn.Module):
         self.out = nn.Conv3d(c0, out_channels, kernel_size=1)
         # Extend only the final head; deterministic parameter names and shapes
         # stay unchanged. Squared error is nonnegative and may exceed one.
-        self.variance_out = (
-            nn.Conv3d(c0, out_channels, kernel_size=1)
-            if self.uncertainty_aware else None
-        )
+        if not self.uncertainty_aware:
+            self.variance_out = None
+        elif self.variance_head_type == "mlp":
+            self.variance_out = nn.Sequential(
+                nn.Conv3d(c0, 32, kernel_size=1),
+                nn.SiLU(inplace=True),
+                nn.Conv3d(32, out_channels, kernel_size=1),
+            )
+        else:
+            self.variance_out = nn.Conv3d(c0, out_channels, kernel_size=1)
         if architecture in (MODEL_VERSION, DIRECT_MODEL_VERSION):
             # Keep the same zero-initialized learned head: v2 starts at the
             # physical input, while v3 starts at zero without the global skip.

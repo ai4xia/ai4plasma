@@ -628,6 +628,29 @@ def parse_args(argv=None):
         default=0.0,
         help="Probability of sampling a high-overlap slide offset 1<=|s|<=6 in multistep continuation.",
     )
+    p.add_argument(
+        "--variance-head-type",
+        choices=("linear", "mlp"),
+        default="linear",
+        help="Variance readout architecture: original 'linear' Conv3d or lightweight 1x1x1 'mlp'.",
+    )
+    p.add_argument(
+        "--init-variance-head-from",
+        type=str,
+        default=None,
+        help="Optional frozen-probe checkpoint path to initialize UNet3D.variance_out.",
+    )
+    p.add_argument(
+        "--freeze-backbone-variance-head-only",
+        action="store_true",
+        help="Freeze backbone and reconstruction head; train only UNet3D.variance_out with a fresh head-only optimizer.",
+    )
+    p.add_argument(
+        "--head-lr",
+        type=float,
+        default=1e-4,
+        help="Fixed learning rate for --freeze-backbone-variance-head-only adaptation.",
+    )
 
     args = p.parse_args(argv)
     is_legacy_v11 = args.masking_sampler == "legacy_v11"
@@ -1731,6 +1754,12 @@ def validate_post_final_continuation(
         compatible_args.high_overlap_sampling_prob = source_args.get(
             "high_overlap_sampling_prob", 0.0,
         )
+        compatible_args.variance_head_type = source_args.get("variance_head_type", "linear")
+        compatible_args.init_variance_head_from = source_args.get("init_variance_head_from", None)
+        compatible_args.freeze_backbone_variance_head_only = source_args.get(
+            "freeze_backbone_variance_head_only", False,
+        )
+        compatible_args.head_lr = source_args.get("head_lr", 1e-4)
     if getattr(args, "gkl_continuation_20ep", False) or getattr(args, "gkl_joint_grad_continuation_20ep", False):
         compatible_args.gkl_continuation_20ep = source_args.get(
             "gkl_continuation_20ep", False,
@@ -5499,16 +5528,31 @@ def main():
         use_attention=args.use_attention,
         spatial_only_pooling=args.spatial_only_pooling,
         uncertainty_aware=args.uncertainty_aware,
+        variance_head_type=getattr(args, "variance_head_type", "linear"),
     ).to(device)
+
+    freeze_head_only = bool(getattr(args, "freeze_backbone_variance_head_only", False))
+    if freeze_head_only:
+        for pname, param in model.named_parameters():
+            param.requires_grad_(pname.startswith("variance_out."))
+        trainable_params = [p for p in model.parameters() if p.requires_grad]
+        n_train = sum(p.numel() for p in trainable_params)
+        rank_print(f"Head-only adaptation: trainable parameters = {n_train} (backbone & out frozen)")
+        optimizer = torch.optim.AdamW(
+            trainable_params,
+            lr=float(getattr(args, "head_lr", 1e-4)),
+            weight_decay=args.weight_decay,
+        )
+    else:
+        optimizer = torch.optim.AdamW(
+            model.parameters(),
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+        )
 
     n_params = sum(p.numel() for p in model.parameters())
     rank_print(f"Model parameters: {n_params / 1e6:.3f} M")
 
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=args.lr,
-        weight_decay=args.weight_decay,
-    )
     scaler = torch.cuda.amp.GradScaler(enabled=(args.amp and device.type == "cuda" and args.amp_dtype == "float16"))
 
     start_epoch = 1
@@ -5519,10 +5563,31 @@ def main():
     if curriculum_state is not None:
         rank_print("Curriculum schedule (successful optimizer updates):", curriculum_state)
     if resume_checkpoint is not None:
-        model.load_state_dict(resume_checkpoint["model"])
-        optimizer.load_state_dict(resume_checkpoint["optimizer"])
-        if resume_checkpoint.get("scaler"):
-            scaler.load_state_dict(resume_checkpoint["scaler"])
+        if freeze_head_only and initial_post_final_continuation:
+            src_sd = dict(resume_checkpoint["model"])
+            init_vh = getattr(args, "init_variance_head_from", None)
+            if getattr(args, "variance_head_type", "linear") == "mlp" or init_vh is not None:
+                # Strip linear variance_out keys before loading strict backbone+out
+                for k_drop in [k for k in src_sd if k.startswith("variance_out.")]:
+                    del src_sd[k_drop]
+                incomp = model.load_state_dict(src_sd, strict=False)
+                bad_miss = [k for k in incomp.missing_keys if not k.startswith("variance_out.")]
+                if bad_miss or incomp.unexpected_keys:
+                    raise RuntimeError(f"Backbone load mismatch: missing={bad_miss}, unexpected={incomp.unexpected_keys}")
+                if init_vh is not None:
+                    probe_ckpt = torch.load(init_vh, map_location="cpu", weights_only=False)
+                    probe_sd = probe_ckpt["state_dict"] if "state_dict" in probe_ckpt else probe_ckpt
+                    mapped_sd = {k.replace("net.", ""): v for k, v in probe_sd.items()}
+                    model.variance_out.load_state_dict(mapped_sd, strict=True)
+                    rank_print(f"Initialized MLP variance_out from {init_vh}")
+            else:
+                model.load_state_dict(src_sd, strict=True)
+            rank_print("Initialized fresh head-only AdamW optimizer (backbone frozen).")
+        else:
+            model.load_state_dict(resume_checkpoint["model"])
+            optimizer.load_state_dict(resume_checkpoint["optimizer"])
+            if resume_checkpoint.get("scaler"):
+                scaler.load_state_dict(resume_checkpoint["scaler"])
         start_epoch = int(resume_checkpoint["epoch"]) + 1
     elif init_checkpoint is not None:
         # Allow deterministic weights to initialize the extended head. Only
@@ -5819,6 +5884,8 @@ def main():
                         warmup_epochs=args.warmup_epochs,
                         min_lr=args.min_lr,
                     ))
+        if freeze_head_only:
+            epoch_lr = float(getattr(args, "head_lr", 1e-4))
         for parameter_group in optimizer.param_groups:
             parameter_group["lr"] = epoch_lr
         if train_sampler is not None:
