@@ -183,7 +183,7 @@ def _worker_uninterrupted_vs_resumed(rank: int, world_size: int, port: int, tmp_
         _ = torch.randn(17, device=device)
 
         ddp_b, opt_b, sc_b, _ = build_state()
-        ck = torch.load(ckpt_path, map_location=device, weights_only=False)
+        ck = torch.load(ckpt_path, map_location=device, weights_only=True)
         ddp_b.module.load_state_dict(ck["model"])
         opt_b.load_state_dict(ck["optimizer"])
         cs_b = dict(ck["curriculum_state"])

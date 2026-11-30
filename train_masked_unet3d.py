@@ -5231,10 +5231,17 @@ def build_epoch_wandb_log(
 
 
 def capture_local_rng_state(device: torch.device) -> Dict[str, Any]:
+    np_state = np.random.get_state()
     state: Dict[str, Any] = {
         "torch_cpu": torch.get_rng_state(),
         "python_random": random.getstate(),
-        "numpy_random": np.random.get_state(),
+        "numpy_random": (
+            str(np_state[0]),
+            np_state[1].tolist(),
+            int(np_state[2]),
+            int(np_state[3]),
+            float(np_state[4]),
+        ),
     }
     if device.type == "cuda" and torch.cuda.is_available():
         state["torch_cuda"] = torch.cuda.get_rng_state(device)
@@ -5293,7 +5300,14 @@ def restore_local_rng_state(
             if rank_state.get("python_random") is not None:
                 random.setstate(rank_state["python_random"])
             if rank_state.get("numpy_random") is not None:
-                np.random.set_state(rank_state["numpy_random"])
+                np_st = rank_state["numpy_random"]
+                np.random.set_state((
+                    str(np_st[0]),
+                    np.asarray(np_st[1], dtype=np.uint32),
+                    int(np_st[2]),
+                    int(np_st[3]),
+                    float(np_st[4]),
+                ))
             return "per_rank"
     if isinstance(saved_rng, dict) and rank == 0:
         set_seed(int(seed) + int(resume_epoch) * 1009)
