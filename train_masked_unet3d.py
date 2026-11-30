@@ -5230,6 +5230,82 @@ def build_epoch_wandb_log(
     return log_data
 
 
+def capture_local_rng_state(device: torch.device) -> Dict[str, Any]:
+    state: Dict[str, Any] = {
+        "torch_cpu": torch.get_rng_state(),
+        "python_random": random.getstate(),
+        "numpy_random": np.random.get_state(),
+    }
+    if device.type == "cuda" and torch.cuda.is_available():
+        state["torch_cuda"] = torch.cuda.get_rng_state(device)
+    return state
+
+
+def gather_rng_states_for_checkpoint(device: torch.device) -> Optional[Dict[str, Any]]:
+    """Gather per-rank RNG states across all ranks; must be called by every rank."""
+    local_state = capture_local_rng_state(device)
+    if distributed_is_initialized():
+        world_size = dist.get_world_size()
+        gathered: List[Optional[Dict[str, Any]]] = [None for _ in range(world_size)]
+        dist.all_gather_object(gathered, local_state)
+        if not is_main_process():
+            return None
+        per_rank = {r: gathered[r] for r in range(world_size)}
+    else:
+        world_size = 1
+        per_rank = {0: local_state}
+    out: Dict[str, Any] = {
+        "world_size": int(world_size),
+        "per_rank": per_rank,
+        "torch_cpu": per_rank[0]["torch_cpu"],
+    }
+    if "torch_cuda" in per_rank[0]:
+        out["torch_cuda"] = per_rank[0]["torch_cuda"]
+    return out
+
+
+def restore_local_rng_state(
+    saved_rng: Any,
+    *,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    seed: int,
+    resume_epoch: int,
+) -> str:
+    """Restore per-rank RNG state with safe legacy/world-size-mismatch fallbacks."""
+    if (
+        isinstance(saved_rng, dict)
+        and isinstance(saved_rng.get("per_rank"), dict)
+    ):
+        saved_ws = int(saved_rng.get("world_size", -1))
+        if saved_ws != int(world_size):
+            set_seed(int(seed) + int(resume_epoch) * 1009 + int(rank))
+            return f"reseeded_world_size_mismatch({saved_ws}->{world_size})"
+        rank_state = saved_rng["per_rank"].get(rank)
+        if rank_state is None:
+            rank_state = saved_rng["per_rank"].get(str(rank))
+        if isinstance(rank_state, dict):
+            if rank_state.get("torch_cpu") is not None:
+                torch.set_rng_state(rank_state["torch_cpu"].cpu())
+            if device.type == "cuda" and torch.cuda.is_available() and rank_state.get("torch_cuda") is not None:
+                torch.cuda.set_rng_state(rank_state["torch_cuda"].cpu(), device)
+            if rank_state.get("python_random") is not None:
+                random.setstate(rank_state["python_random"])
+            if rank_state.get("numpy_random") is not None:
+                np.random.set_state(rank_state["numpy_random"])
+            return "per_rank"
+    if isinstance(saved_rng, dict) and rank == 0:
+        set_seed(int(seed) + int(resume_epoch) * 1009)
+        if saved_rng.get("torch_cpu") is not None:
+            torch.set_rng_state(saved_rng["torch_cpu"].cpu())
+        if device.type == "cuda" and torch.cuda.is_available() and saved_rng.get("torch_cuda") is not None:
+            torch.cuda.set_rng_state(saved_rng["torch_cuda"].cpu(), device)
+        return "legacy_rank0_fallback"
+    set_seed(int(seed) + int(resume_epoch) * 1009 + int(rank))
+    return "legacy_reseeded" if isinstance(saved_rng, dict) else "reseeded_no_rng_state"
+
+
 def save_checkpoint(
     path: Path,
     model: torch.nn.Module,
@@ -5240,8 +5316,18 @@ def save_checkpoint(
     wandb_run_id: Optional[str] = None,
     scaler: Optional[Any] = None,
     curriculum_state: Optional[Dict[str, Any]] = None,
+    rng_state: Optional[Dict[str, Any]] = None,
 ) -> None:
     model_to_save = model.module if isinstance(model, DistributedDataParallel) else model
+    if rng_state is None:
+        local_dev = next(model_to_save.parameters()).device
+        local_state = capture_local_rng_state(local_dev)
+        rng_state = {
+            "world_size": 1,
+            "per_rank": {0: local_state},
+            "torch_cpu": local_state["torch_cpu"],
+            **({"torch_cuda": local_state["torch_cuda"]} if "torch_cuda" in local_state else {}),
+        }
     ckpt = {
         "model": model_to_save.state_dict(),
         "optimizer": optimizer.state_dict(),
@@ -5251,10 +5337,7 @@ def save_checkpoint(
         "wandb_run_id": wandb_run_id,
         "split_path": str(FIXED_SPLIT_PATH),
         "split_sha256": fixed_split_sha256(),
-        "rng_state": {
-            "torch_cpu": torch.get_rng_state(),
-            **({"torch_cuda": torch.cuda.get_rng_state()} if torch.cuda.is_available() else {}),
-        },
+        "rng_state": rng_state,
     }
     if scaler is not None and scaler.is_enabled():
         ckpt["scaler"] = scaler.state_dict()
@@ -5701,14 +5784,15 @@ def main():
                 optimizer.load_state_dict(resume_checkpoint["optimizer"])
                 if resume_checkpoint.get("scaler"):
                     scaler.load_state_dict(resume_checkpoint["scaler"])
-                saved_rng = resume_checkpoint.get("rng_state")
-                if isinstance(saved_rng, dict) and rank == 0:
-                    if saved_rng.get("torch_cpu") is not None:
-                        torch.set_rng_state(saved_rng["torch_cpu"].cpu())
-                    if torch.cuda.is_available() and saved_rng.get("torch_cuda") is not None:
-                        torch.cuda.set_rng_state(saved_rng["torch_cuda"].cpu(), device)
-                elif rank != 0:
-                    set_seed(int(args.seed) + (int(resume_checkpoint["epoch"]) + 1) * 1009 + rank)
+                rng_mode = restore_local_rng_state(
+                    resume_checkpoint.get("rng_state"),
+                    rank=rank,
+                    world_size=world_size,
+                    device=device,
+                    seed=int(args.seed),
+                    resume_epoch=int(resume_checkpoint["epoch"]) + 1,
+                )
+                rank_print(f"Restored RNG state mode: {rng_mode}")
         start_epoch = int(resume_checkpoint["epoch"]) + 1
     elif init_checkpoint is not None:
         # Allow deterministic weights to initialize the extended head. Only
@@ -6506,6 +6590,7 @@ def main():
         epoch_log(f"  epoch_seconds={row['epoch_seconds']:.2f} "
                   f"AMP skipped rank-steps={row['amp_skipped_steps']:.0f} "
                   f"scale={row['amp_scale_start']:g}->{row['amp_scale_end']:g}")
+        epoch_rng_state = gather_rng_states_for_checkpoint(device)
         if is_main_process():
             save_history_atomic(history_path, history)
             save_checkpoint(
@@ -6518,6 +6603,7 @@ def main():
                 wandb_run_id=wandb_run.id if wandb_run is not None else None,
                 scaler=scaler,
                 curriculum_state=curriculum_state,
+                rng_state=epoch_rng_state,
             )
             if getattr(args, "save_epoch_checkpoints", False):
                 save_checkpoint(
@@ -6530,11 +6616,13 @@ def main():
                     wandb_run_id=wandb_run.id if wandb_run is not None else None,
                     scaler=scaler,
                     curriculum_state=curriculum_state,
+                    rng_state=epoch_rng_state,
                 )
         if distributed_is_initialized():
             dist.barrier()
         if dynamic_termination:
             if phase_d_diag is not None and phase_d_diag["training_complete"]:
+                final_rng_state = gather_rng_states_for_checkpoint(device)
                 if is_main_process():
                     save_checkpoint(
                         out_dir / "final.pt",
@@ -6546,6 +6634,7 @@ def main():
                         wandb_run_id=wandb_run.id if wandb_run is not None else None,
                         scaler=scaler,
                         curriculum_state=curriculum_state,
+                        rng_state=final_rng_state,
                     )
                     epoch_log(
                         f"Saved final checkpoint at epoch {epoch} "
@@ -6561,6 +6650,7 @@ def main():
             and curriculum_state is not None
             and int(curriculum_state.get("multistep_total_forwards", 0)) >= int(args.max_total_forwards)
         ):
+            final_rng_state = gather_rng_states_for_checkpoint(device)
             if is_main_process():
                 save_checkpoint(
                     out_dir / "final.pt",
@@ -6572,6 +6662,7 @@ def main():
                     wandb_run_id=wandb_run.id if wandb_run is not None else None,
                     scaler=scaler,
                     curriculum_state=curriculum_state,
+                    rng_state=final_rng_state,
                 )
                 epoch_log(
                     f"Saved multistep final checkpoint at epoch {epoch} "
@@ -6586,6 +6677,7 @@ def main():
                 dist.barrier()
             if curriculum_state is not None:
                 require_complete_curriculum(curriculum_state, epoch)
+            final_rng_state = gather_rng_states_for_checkpoint(device)
             if is_main_process():
                 save_checkpoint(
                     out_dir / "final.pt",
@@ -6597,6 +6689,7 @@ def main():
                     wandb_run_id=wandb_run.id if wandb_run is not None else None,
                     scaler=scaler,
                     curriculum_state=curriculum_state,
+                    rng_state=final_rng_state,
                 )
                 epoch_log(f"Saved predetermined final checkpoint at epoch {epoch}")
             if distributed_is_initialized():
