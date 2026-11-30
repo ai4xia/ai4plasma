@@ -4040,6 +4040,10 @@ def train_one_epoch(
                 else int(dataset.run_lengths[str(rn)])
                 for rn in run_names
             )
+            if distributed_is_initialized():
+                min_len_tensor = torch.tensor([min_run_len], device=device, dtype=torch.int64)
+                dist.all_reduce(min_len_tensor, op=dist.ReduceOp.MIN)
+                min_run_len = int(min_len_tensor.item())
             max_feasible_step = max(0, (min_run_len - 1) // max(1, step_multistep_k - 1))
             step_slide = sample_slide_step(
                 lambda_slide, window_size=int(y.shape[-3]), generator=slide_rng,
@@ -4059,7 +4063,7 @@ def train_one_epoch(
             for r_name, t0_h in zip(run_names, t0_hints):
                 ws = sample_sliding_window_trajectory(
                     dataset, str(r_name), int(t0_h), step_slide, step_multistep_k,
-                    int(y.shape[-3]), mean, std, device, generator=slide_rng,
+                    int(y.shape[-3]), mean, std, device, generator=None,
                     allowed_runs=allowed_runs,
                 )
                 for k_i, w_k in enumerate(ws):
