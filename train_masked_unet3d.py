@@ -3676,7 +3676,19 @@ def sample_sliding_window_trajectory(
             ).squeeze(0)
             for k in range(num_windows)
         ]
-    t0 = 0 if slide_step > 0 else max_start
+    valid_padded = [
+        s0 for s0 in range(0, max_start + 1)
+        if -(window_size - 1) <= s0 + span <= length - 1
+    ]
+    if not valid_padded:
+        raise ValueError(
+            f"Run {run_name} (length={length}) has no non-empty {num_windows}-step "
+            f"trajectory for slide_step={slide_step} and window_size={window_size}"
+        )
+    if t0_hint is not None and int(t0_hint) in valid_padded:
+        t0 = int(t0_hint)
+    else:
+        t0 = valid_padded[int(torch.randint(len(valid_padded), (1,), generator=generator).item())]
     return [
         PhaseDStreamingBatch.extract_padded_window(
             dataset, run_name, t0 + k * slide_step, window_size, mean, std, device,
@@ -4020,13 +4032,29 @@ def train_one_epoch(
                 slide_lambda_start = lambda_slide
             slide_lambda_end = lambda_slide
             slide_batch_count += 1
+            run_names = batch["metadata"]["run_name"]
+            t0_hints = batch["metadata"]["t0"]
+            min_run_len = min(
+                int(dataset.get_run_length(str(rn)))
+                if hasattr(dataset, "get_run_length")
+                else int(dataset.run_lengths[str(rn)])
+                for rn in run_names
+            )
+            max_feasible_step = max(0, (min_run_len - 1) // max(1, step_multistep_k - 1))
             step_slide = sample_slide_step(
                 lambda_slide, window_size=int(y.shape[-3]), generator=slide_rng,
                 high_overlap_prob=high_overlap_sampling_prob,
             )
+            for _ in range(16):
+                if abs(step_slide) <= max_feasible_step:
+                    break
+                step_slide = sample_slide_step(
+                    lambda_slide, window_size=int(y.shape[-3]), generator=slide_rng,
+                    high_overlap_prob=high_overlap_sampling_prob,
+                )
+            if abs(step_slide) > max_feasible_step:
+                step_slide = max_feasible_step if step_slide > 0 else -max_feasible_step
             slide_counts[step_slide + int(y.shape[-3])] += 1
-            run_names = batch["metadata"]["run_name"]
-            t0_hints = batch["metadata"]["t0"]
             traj_lists = [[] for _ in range(step_multistep_k)]
             for r_name, t0_h in zip(run_names, t0_hints):
                 ws = sample_sliding_window_trajectory(
