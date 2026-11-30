@@ -3135,6 +3135,55 @@ class PhaseDStreamingBatch:
             )
         return window
 
+    @staticmethod
+    def extract_padded_window(
+        dataset,
+        run_name: str,
+        start: int,
+        window_size: int,
+        mean: torch.Tensor,
+        std: torch.Tensor,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Extract one normalized (4, T, X, Z) window, NaN-padding outside [0, length)."""
+        length = (
+            int(dataset.get_run_length(run_name))
+            if hasattr(dataset, "get_run_length")
+            else int(dataset.run_lengths[run_name])
+        )
+        source_start = max(int(start), 0)
+        source_end = min(int(start) + int(window_size), length)
+        if source_start < source_end:
+            if hasattr(dataset, "get_run_slice"):
+                physical_slice = dataset.get_run_slice(run_name, source_start, source_end)
+            else:
+                physical_slice = dataset.get_run(run_name)[:, source_start:source_end]
+            norm_slice = normalize(
+                physical_slice.unsqueeze(0).to(device=device, dtype=torch.float32),
+                mean,
+                std,
+            ).squeeze(0)
+            if source_start == start and source_end == start + window_size:
+                return norm_slice
+            window = norm_slice.new_full(
+                (4, int(window_size), norm_slice.shape[2], norm_slice.shape[3]),
+                float("nan"),
+            )
+            destination_start = source_start - int(start)
+            window[:, destination_start:destination_start + (source_end - source_start)] = norm_slice
+            return window
+        probe = (
+            dataset.get_run_slice(run_name, 0, 1)
+            if hasattr(dataset, "get_run_slice")
+            else dataset.get_run(run_name)[:, :1]
+        )
+        return torch.full(
+            (4, int(window_size), int(probe.shape[2]), int(probe.shape[3])),
+            float("nan"),
+            device=device,
+            dtype=torch.float32,
+        )
+
     def current_targets(self) -> Tuple[torch.Tensor, Dict[str, List[Any]]]:
         self._ensure_slots()
         trajectories = [slot for slot in self.slots if slot is not None]
@@ -3747,33 +3796,37 @@ def curriculum_forward_loss(
             next_mean, next_variance = model(
                 reuse_input, detach_variance_features=detach_variance_features,
             )
-            next_mu_loss = reconstruction_mse_loss(
-                next_mean, reuse_target, exact_mask, weighting=reconstruction_loss_weighting
-            )
-            if gkl_alpha is not None and lambda_v > 0:
-                alpha = float(gkl_alpha)
-                next_l_st = (
-                    predicted_error_mse_loss(
-                        next_variance, next_mean, reuse_target, "student_t_nll", student_t_df,
-                        detach_mean=False,
-                    )
-                    if alpha < 1.0 else next_mu_loss.new_zeros(())
+            if torch.isfinite(reuse_target).any():
+                next_mu_loss = reconstruction_mse_loss(
+                    next_mean, reuse_target, exact_mask, weighting=reconstruction_loss_weighting
                 )
-                next_l_gkl = (
-                    predicted_error_mse_loss(
-                        next_variance, next_mean, reuse_target, "generalized_kl", student_t_df,
+                if gkl_alpha is not None and lambda_v > 0:
+                    alpha = float(gkl_alpha)
+                    next_l_st = (
+                        predicted_error_mse_loss(
+                            next_variance, next_mean, reuse_target, "student_t_nll", student_t_df,
+                            detach_mean=False,
+                        )
+                        if alpha < 1.0 else next_mu_loss.new_zeros(())
+                    )
+                    next_l_gkl = (
+                        predicted_error_mse_loss(
+                            next_variance, next_mean, reuse_target, "generalized_kl", student_t_df,
+                            detach_mean=detach_mean,
+                        )
+                        if alpha > 0.0 else next_mu_loss.new_zeros(())
+                    )
+                    next_var_loss = (1.0 - alpha) * next_l_st + alpha * next_l_gkl
+                    components[f"L_student_t_{pass_index}"] = next_l_st.detach()
+                    components[f"L_gkl_{pass_index}"] = next_l_gkl.detach()
+                else:
+                    next_var_loss = predicted_error_mse_loss(
+                        next_variance, next_mean, reuse_target, uncertainty_loss, student_t_df,
                         detach_mean=detach_mean,
                     )
-                    if alpha > 0.0 else next_mu_loss.new_zeros(())
-                )
-                next_var_loss = (1.0 - alpha) * next_l_st + alpha * next_l_gkl
-                components[f"L_student_t_{pass_index}"] = next_l_st.detach()
-                components[f"L_gkl_{pass_index}"] = next_l_gkl.detach()
             else:
-                next_var_loss = predicted_error_mse_loss(
-                    next_variance, next_mean, reuse_target, uncertainty_loss, student_t_df,
-                    detach_mean=detach_mean,
-                )
+                next_mu_loss = next_mean.sum() * 0.0
+                next_var_loss = next_variance.sum() * 0.0
             check_stage1(
                 torch.isfinite(next_mean).all()
                 & torch.isfinite(next_variance).all()
