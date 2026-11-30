@@ -3919,6 +3919,7 @@ def train_one_epoch(
     adaptive_phase_d_sliding: bool = False,
     dataset: Optional[Any] = None,
     slide_rng: Optional[torch.Generator] = None,
+    local_slide_rng: Optional[torch.Generator] = None,
     allowed_runs: Optional[AbstractSet[str]] = None,
     reconstruction_loss_weighting: str = "group_balanced",
     grid_match_prob: float = 0.0,
@@ -3990,9 +3991,11 @@ def train_one_epoch(
     sliding_active = bool((phase_d_sliding_curriculum or adaptive_phase_d_sliding or multistep_active) and curriculum_state is not None)
     if sliding_active and dataset is None:
         raise ValueError("Unified sliding-window Phase D requires dataset access")
+    rank = dist.get_rank() if distributed_is_initialized() else 0
     if sliding_active and slide_rng is None:
-        rank = dist.get_rank() if distributed_is_initialized() else 0
-        slide_rng = torch.Generator().manual_seed(int(epoch_number) * 1009 + rank)
+        slide_rng = torch.Generator().manual_seed(int(epoch_number) * 1009)
+    if sliding_active and local_slide_rng is None:
+        local_slide_rng = torch.Generator().manual_seed(int(epoch_number) * 1009 + 7919 * (rank + 1))
     slide_counts = torch.zeros(49, device=device, dtype=torch.float64) if sliding_active else None
     slide_lambda_sum = 0.0
     slide_lambda_start = None
@@ -4040,20 +4043,16 @@ def train_one_epoch(
                 else int(dataset.run_lengths[str(rn)])
                 for rn in run_names
             )
-            if distributed_is_initialized():
-                min_len_tensor = torch.tensor([min_run_len], device=device, dtype=torch.int64)
-                dist.all_reduce(min_len_tensor, op=dist.ReduceOp.MIN)
-                min_run_len = int(min_len_tensor.item())
             max_feasible_step = max(0, (min_run_len - 1) // max(1, step_multistep_k - 1))
             step_slide = sample_slide_step(
-                lambda_slide, window_size=int(y.shape[-3]), generator=slide_rng,
+                lambda_slide, window_size=int(y.shape[-3]), generator=local_slide_rng,
                 high_overlap_prob=high_overlap_sampling_prob,
             )
             for _ in range(16):
                 if abs(step_slide) <= max_feasible_step:
                     break
                 step_slide = sample_slide_step(
-                    lambda_slide, window_size=int(y.shape[-3]), generator=slide_rng,
+                    lambda_slide, window_size=int(y.shape[-3]), generator=local_slide_rng,
                     high_overlap_prob=high_overlap_sampling_prob,
                 )
             if abs(step_slide) > max_feasible_step:
@@ -4063,7 +4062,7 @@ def train_one_epoch(
             for r_name, t0_h in zip(run_names, t0_hints):
                 ws = sample_sliding_window_trajectory(
                     dataset, str(r_name), int(t0_h), step_slide, step_multistep_k,
-                    int(y.shape[-3]), mean, std, device, generator=None,
+                    int(y.shape[-3]), mean, std, device, generator=local_slide_rng,
                     allowed_runs=allowed_runs,
                 )
                 for k_i, w_k in enumerate(ws):
@@ -4078,7 +4077,7 @@ def train_one_epoch(
             slide_lambda_end = lambda_slide
             slide_batch_count += 1
             step_slide = sample_slide_step(
-                lambda_slide, window_size=int(y.shape[-3]), generator=slide_rng,
+                lambda_slide, window_size=int(y.shape[-3]), generator=local_slide_rng,
                 high_overlap_prob=high_overlap_sampling_prob,
             )
             slide_counts[step_slide + int(y.shape[-3])] += 1
@@ -4089,7 +4088,7 @@ def train_one_epoch(
                 for r_name, t0_h in zip(run_names, t0_hints):
                     wa, wb, _, _ = sample_sliding_window_pair(
                         dataset, str(r_name), int(t0_h), step_slide,
-                        int(y.shape[-3]), mean, std, device, generator=slide_rng,
+                        int(y.shape[-3]), mean, std, device, generator=local_slide_rng,
                         allowed_runs=allowed_runs,
                     )
                     pair_a.append(wa)
@@ -5252,6 +5251,10 @@ def save_checkpoint(
         "wandb_run_id": wandb_run_id,
         "split_path": str(FIXED_SPLIT_PATH),
         "split_sha256": fixed_split_sha256(),
+        "rng_state": {
+            "torch_cpu": torch.get_rng_state(),
+            **({"torch_cuda": torch.cuda.get_rng_state()} if torch.cuda.is_available() else {}),
+        },
     }
     if scaler is not None and scaler.is_enabled():
         ckpt["scaler"] = scaler.state_dict()
@@ -5698,6 +5701,12 @@ def main():
                 optimizer.load_state_dict(resume_checkpoint["optimizer"])
                 if resume_checkpoint.get("scaler"):
                     scaler.load_state_dict(resume_checkpoint["scaler"])
+                saved_rng = resume_checkpoint.get("rng_state")
+                if isinstance(saved_rng, dict):
+                    if saved_rng.get("torch_cpu") is not None:
+                        torch.set_rng_state(saved_rng["torch_cpu"].cpu())
+                    if torch.cuda.is_available() and saved_rng.get("torch_cuda") is not None:
+                        torch.cuda.set_rng_state(saved_rng["torch_cuda"].cpu(), device)
         start_epoch = int(resume_checkpoint["epoch"]) + 1
     elif init_checkpoint is not None:
         # Allow deterministic weights to initialize the extended head. Only
@@ -6020,6 +6029,14 @@ def main():
             if (getattr(args, "multistep_recursive_continuation", False) or phase_d_multistep_active)
             else None
         )
+        ms_local_slide_rng = (
+            torch.Generator().manual_seed(
+                int(args.seed) + int(epoch) * 1009
+                + 7919 * ((dist.get_rank() if distributed_is_initialized() else 0) + 1)
+            )
+            if (getattr(args, "multistep_recursive_continuation", False) or phase_d_multistep_active)
+            else None
+        )
 
         train_metrics = train_one_epoch(
             model=model,
@@ -6085,6 +6102,7 @@ def main():
             diverse_spatial_grid=bool(getattr(args, "diverse_spatial_grid", False)),
             reject_joint_empty=bool(getattr(args, "reject_joint_empty", False)),
             slide_rng=ms_slide_rng,
+            local_slide_rng=ms_local_slide_rng,
             multistep_recursive_continuation=bool(getattr(args, "multistep_recursive_continuation", False)),
             phase_d_multistep_active=phase_d_multistep_active,
             multistep_k_min=int(getattr(args, "multistep_k_min", 2)),

@@ -109,6 +109,7 @@ def _ddp_worker(rank: int, world_size: int, port: int):
         cstate["slide_ramp_start_step"] = 24
 
         slide_rng = torch.Generator().manual_seed(20261130)
+        local_slide_rng = torch.Generator().manual_seed(20261130 + 7919 * (rank + 1))
 
         metrics = train_one_epoch(
             model=ddp_model,
@@ -137,6 +138,7 @@ def _ddp_worker(rank: int, world_size: int, port: int):
             adaptive_phase_d_sliding=True,
             dataset=ds,
             slide_rng=slide_rng,
+            local_slide_rng=local_slide_rng,
             reconstruction_loss_weighting="channel_equal",
             interior_uniform_weight=0.5,
             diverse_spatial_grid=True,
@@ -151,12 +153,18 @@ def _ddp_worker(rank: int, world_size: int, port: int):
         assert cstate["successful_optimizer_steps"] == 112
         assert metrics["optimizer_updates"] == 12
 
-        # Verify shared slide_rng state is byte-for-byte identical across all 4 ranks!
+        # 1. Shared global slide_rng state must remain byte-for-byte identical across all 4 ranks
         rng_state = slide_rng.get_state().to(device)
         gathered = [torch.empty_like(rng_state) for _ in range(world_size)]
         dist.all_gather(gathered, rng_state)
         for r in range(1, world_size):
-            assert torch.equal(gathered[0], gathered[r]), f"slide_rng diverged on rank {r}!"
+            assert torch.equal(gathered[0], gathered[r]), f"Global slide_rng diverged on rank {r}!"
+
+        # 2. Rank-local RNG states must differ across ranks (independent offsets)
+        local_state = local_slide_rng.get_state().to(device)
+        gathered_local = [torch.empty_like(local_state) for _ in range(world_size)]
+        dist.all_gather(gathered_local, local_state)
+        assert any(not torch.equal(gathered_local[0], gathered_local[r]) for r in range(1, world_size))
     finally:
         dist.destroy_process_group()
 
