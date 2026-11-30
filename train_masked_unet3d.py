@@ -651,6 +651,16 @@ def parse_args(argv=None):
         default=1e-4,
         help="Fixed learning rate for --freeze-backbone-variance-head-only adaptation.",
     )
+    p.add_argument(
+        "--fresh-optimizer-continuation",
+        action="store_true",
+        help="Initialize a fresh full-model optimizer when continuing from a consolidated model checkpoint.",
+    )
+    p.add_argument(
+        "--phase-d-multistep-recursive",
+        action="store_true",
+        help="During from-scratch Phase D (once slide_ramp is armed), run fully differentiable K-step recursive training instead of legacy detached 1-forward streaming.",
+    )
 
     args = p.parse_args(argv)
     is_legacy_v11 = args.masking_sampler == "legacy_v11"
@@ -669,12 +679,21 @@ def parse_args(argv=None):
             p.error("--multistep-k-min must be >= 2 and <= --multistep-k-max")
         if args.max_total_forwards is not None and args.max_total_forwards < 1:
             p.error("--max-total-forwards must be >= 1")
-    if args.trajectory_consistent_observations and not args.multistep_recursive_continuation:
-        p.error("--trajectory-consistent-observations requires --multistep-recursive-continuation")
+    if args.phase_d_multistep_recursive:
+        if not args.curriculum_training:
+            p.error("--phase-d-multistep-recursive requires --curriculum-training")
+        if args.multistep_k_min < 2 or args.multistep_k_max < args.multistep_k_min:
+            p.error("--multistep-k-min must be >= 2 and <= --multistep-k-max")
+    if args.trajectory_consistent_observations and not (
+        args.multistep_recursive_continuation or args.phase_d_multistep_recursive
+    ):
+        p.error("--trajectory-consistent-observations requires --multistep-recursive-continuation or --phase-d-multistep-recursive")
     if not (0.0 <= float(args.high_overlap_sampling_prob) <= 1.0):
         p.error("--high-overlap-sampling-prob must lie in [0, 1]")
-    if float(args.high_overlap_sampling_prob) > 0.0 and not args.multistep_recursive_continuation:
-        p.error("--high-overlap-sampling-prob > 0 requires --multistep-recursive-continuation")
+    if float(args.high_overlap_sampling_prob) > 0.0 and not (
+        args.multistep_recursive_continuation or args.phase_d_multistep_recursive
+    ):
+        p.error("--high-overlap-sampling-prob > 0 requires --multistep-recursive-continuation or --phase-d-multistep-recursive")
     if args.differentiable_phase_c_reuse and not (
         args.gkl_joint_grad_continuation_20ep
         or args.gkl_masking_continuation_20ep
@@ -1514,7 +1533,8 @@ def validate_post_final_continuation(
         raise ValueError(
             "Post-final continuation must write to a different run directory"
         )
-    for key in ("model", "optimizer", "stats", "epoch", "args", "curriculum_state"):
+    req_keys = ("model", "stats", "epoch", "args", "curriculum_state") if getattr(args, "fresh_optimizer_continuation", False) else ("model", "optimizer", "stats", "epoch", "args", "curriculum_state")
+    for key in req_keys:
         if key not in checkpoint or checkpoint[key] is None:
             raise ValueError(f"Continuation source is missing checkpoint {key!r}")
     source_args = checkpoint["args"]
@@ -1760,6 +1780,7 @@ def validate_post_final_continuation(
             "freeze_backbone_variance_head_only", False,
         )
         compatible_args.head_lr = source_args.get("head_lr", 1e-4)
+        compatible_args.fresh_optimizer_continuation = source_args.get("fresh_optimizer_continuation", False)
     if getattr(args, "gkl_continuation_20ep", False) or getattr(args, "gkl_joint_grad_continuation_20ep", False):
         compatible_args.gkl_continuation_20ep = source_args.get(
             "gkl_continuation_20ep", False,
@@ -1819,17 +1840,18 @@ def validate_post_final_continuation(
         raise ValueError("Continuation source curriculum is not fully complete")
     if tuple(checkpoint["curriculum_state"].get(key) for key in ("lambda_v", "lambda_r")) != (1.0, 1.0):
         raise ValueError("Continuation source must record lambda_v=lambda_r=1")
-    optimizer = checkpoint["optimizer"]
-    if not optimizer.get("state"):
-        raise ValueError("Continuation source has no optimizer state to restore")
-    group_lrs = [group.get("lr") for group in optimizer.get("param_groups", [])]
-    if not group_lrs or any(
-        lr is None or not math.isclose(float(lr), args.min_lr, rel_tol=0.0, abs_tol=1e-15)
-        for lr in group_lrs
-    ):
-        raise ValueError(
-            f"Continuation source optimizer LR is not the requested floor {args.min_lr:g}"
-        )
+    if not getattr(args, "fresh_optimizer_continuation", False):
+        optimizer = checkpoint["optimizer"]
+        if not optimizer.get("state"):
+            raise ValueError("Continuation source has no optimizer state to restore")
+        group_lrs = [group.get("lr") for group in optimizer.get("param_groups", [])]
+        if not group_lrs or any(
+            lr is None or not math.isclose(float(lr), args.min_lr, rel_tol=0.0, abs_tol=1e-15)
+            for lr in group_lrs
+        ):
+            raise ValueError(
+                f"Continuation source optimizer LR is not the requested floor {args.min_lr:g}"
+            )
 
 
 def split_by_run(
@@ -3840,6 +3862,7 @@ def train_one_epoch(
     diverse_spatial_grid: bool = False,
     reject_joint_empty: bool = False,
     multistep_recursive_continuation: bool = False,
+    phase_d_multistep_active: bool = False,
     multistep_k_min: int = 2,
     multistep_k_max: int = 2,
     max_total_forwards: Optional[int] = None,
@@ -3898,7 +3921,8 @@ def train_one_epoch(
         if curriculum_state is None or not curriculum_is_complete(curriculum_state):
             raise ValueError("Stateful Phase D requires a complete curriculum")
         phase_d_stream.begin_epoch()
-    sliding_active = bool((phase_d_sliding_curriculum or adaptive_phase_d_sliding or multistep_recursive_continuation) and curriculum_state is not None)
+    multistep_active = bool(multistep_recursive_continuation or phase_d_multistep_active)
+    sliding_active = bool((phase_d_sliding_curriculum or adaptive_phase_d_sliding or multistep_active) and curriculum_state is not None)
     if sliding_active and dataset is None:
         raise ValueError("Unified sliding-window Phase D requires dataset access")
     if sliding_active and slide_rng is None:
@@ -3931,7 +3955,7 @@ def train_one_epoch(
         step_slide = 0
         reuse_targets = None
         step_multistep_k: Optional[int] = None
-        if multistep_recursive_continuation and curriculum_state is not None:
+        if multistep_active and curriculum_state is not None:
             step_multistep_k = (
                 int(multistep_k_min)
                 if multistep_k_min == multistep_k_max
@@ -4056,7 +4080,7 @@ def train_one_epoch(
                 else (1 if curriculum_config == "three_phase_global_cosine" else 2)
             )
             if lambda_r > 0 and not phase_d_active:
-                if step_multistep_k is not None and trajectory_consistent_observations:
+                if trajectory_consistent_observations:
                     reuse_masks = build_trajectory_consistent_reuse_masks(
                         mask,
                         magnetic_patterns=magnetic_patterns,
@@ -5585,9 +5609,10 @@ def main():
             rank_print("Initialized fresh head-only AdamW optimizer (backbone frozen).")
         else:
             model.load_state_dict(resume_checkpoint["model"])
-            optimizer.load_state_dict(resume_checkpoint["optimizer"])
-            if resume_checkpoint.get("scaler"):
-                scaler.load_state_dict(resume_checkpoint["scaler"])
+            if not (getattr(args, "fresh_optimizer_continuation", False) and initial_post_final_continuation):
+                optimizer.load_state_dict(resume_checkpoint["optimizer"])
+                if resume_checkpoint.get("scaler"):
+                    scaler.load_state_dict(resume_checkpoint["scaler"])
         start_epoch = int(resume_checkpoint["epoch"]) + 1
     elif init_checkpoint is not None:
         # Allow deterministic weights to initialize the extended head. Only
@@ -5894,16 +5919,20 @@ def main():
             epoch_progress.set_postfix(phase="train", lr=f"{epoch_lr:.8g}")
 
         active_phase_d_stream = None
+        phase_d_multistep_active = False
         if curriculum_state is not None and not getattr(args, "multistep_recursive_continuation", False):
             phase_index_at_start = curriculum_phase(
                 epoch, curriculum_state, *curriculum_weights(curriculum_state),
                 args.curriculum_config,
             )[0]
             if phase_index_at_start == 3:
-                active_phase_d_stream = phase_d_stream
+                if getattr(args, "phase_d_multistep_recursive", False):
+                    phase_d_multistep_active = True
+                else:
+                    active_phase_d_stream = phase_d_stream
         ms_slide_rng = (
             torch.Generator().manual_seed(int(args.seed) + int(epoch) * 1009)
-            if getattr(args, "multistep_recursive_continuation", False)
+            if (getattr(args, "multistep_recursive_continuation", False) or phase_d_multistep_active)
             else None
         )
 
@@ -5972,6 +6001,7 @@ def main():
             reject_joint_empty=bool(getattr(args, "reject_joint_empty", False)),
             slide_rng=ms_slide_rng,
             multistep_recursive_continuation=bool(getattr(args, "multistep_recursive_continuation", False)),
+            phase_d_multistep_active=phase_d_multistep_active,
             multistep_k_min=int(getattr(args, "multistep_k_min", 2)),
             multistep_k_max=int(getattr(args, "multistep_k_max", 2)),
             max_total_forwards=getattr(args, "max_total_forwards", None),
