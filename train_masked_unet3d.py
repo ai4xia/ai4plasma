@@ -5702,11 +5702,13 @@ def main():
                 if resume_checkpoint.get("scaler"):
                     scaler.load_state_dict(resume_checkpoint["scaler"])
                 saved_rng = resume_checkpoint.get("rng_state")
-                if isinstance(saved_rng, dict):
+                if isinstance(saved_rng, dict) and rank == 0:
                     if saved_rng.get("torch_cpu") is not None:
                         torch.set_rng_state(saved_rng["torch_cpu"].cpu())
                     if torch.cuda.is_available() and saved_rng.get("torch_cuda") is not None:
                         torch.cuda.set_rng_state(saved_rng["torch_cuda"].cpu(), device)
+                elif rank != 0:
+                    set_seed(int(args.seed) + (int(resume_checkpoint["epoch"]) + 1) * 1009 + rank)
         start_epoch = int(resume_checkpoint["epoch"]) + 1
     elif init_checkpoint is not None:
         # Allow deterministic weights to initialize the extended head. Only
